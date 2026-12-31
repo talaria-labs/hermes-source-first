@@ -8,6 +8,8 @@
 hermes plugins install source-first
 ```
 
+Needs Hermes 1.1.0 or later.
+
 Source First is a platform, not a fixed list. It keeps a catalog of expert sources per domain (vendor guidance, standards, recognized experts), tells your agent to use them before its own memory, and reminds it at the right moment. It ships with a starter catalog. You shape it to your own domains, and the community grows it.
 
 ## How the value builds up

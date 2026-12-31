@@ -4,7 +4,7 @@
 
 - The plugin now uses Hermes's Python SDK (`hermes_sdk`) instead of `register(ctx)`. It needs Hermes 1.1.0 or later; on Hermes 1.0.x, stay on 0.10.0. Settings, reminders, commands, the `consult` skill and the usage journal keep their behavior and location.
 - `hermes source-first` subcommands also work with `plugins.isolation: host`.
-- YAML is read with `ruamel.yaml`, which Hermes ships; it is declared in `python_dependencies`. `GITHUB_TOKEN` and `GH_TOKEN` are declared as optional.
+- YAML is read with `ruamel.yaml`, which Hermes ships; it is declared in `python_dependencies`. Your own `sources_file` now follows YAML 1.2: unquoted `on`, `off`, `yes` and `no` are text, so they work as `topics`. `GITHUB_TOKEN` and `GH_TOKEN` are declared as optional.
 
 ## 0.10.0
 

@@ -366,6 +366,14 @@ class Sdk(unittest.TestCase):
         self.assertEqual([(r["event"], r["source"]) for r in rows], [("consult", "modern-web-guidance")])
         self.assertIn("1  front-web/modern-web-guidance", host.run_command("source-first usage"))
 
+    def test_a_call_in_flight_during_a_reload_is_not_refused(self):
+        class Disposed:
+            @property
+            def profile_home(self):
+                raise RuntimeError("plugin activation has been disposed")
+
+        self.assertIsNone(es._refuse(mock.Mock(services=Disposed()), mock.Mock()))
+
     def test_topic_hint_adds_context_once(self):
         host = self.host()
         event = {"user_message": "édite le compose.yaml", "conversation_history": [], "is_first_turn": True,

@@ -185,7 +185,11 @@ def _hint(ctx, event):
 
 @plugin.on(tool.before_call)
 def _refuse(ctx, event):
-    text = _state(ctx.services).guard.refusal(event.tool_name, event.args, **_ids(event))
+    try:
+        guard = _state(ctx.services).guard
+    except RuntimeError:  # call in flight while the plugin reloads: Hermes would turn the error into a refusal
+        return None
+    text = guard.refusal(event.tool_name, event.args, **_ids(event))
     return ToolBlock(text) if text else None
 
 
