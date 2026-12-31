@@ -1,10 +1,16 @@
-"""Tests for source-first. Standard library only; no network (fetch is injected)."""
+"""Tests for source-first. Needs `hermes_sdk` (ships with Hermes) on the path; no network (fetch is injected)."""
 import importlib.util
+import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
+
+from hermes_sdk import tool, turn
+from hermes_sdk.testing import FakeSecrets, FakeServices, TestHost
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location(
@@ -27,12 +33,12 @@ class Reading(unittest.TestCase):
 
     def test_hint_once_per_session_and_skipped_after_consultation(self):
         g = es.Guard(READING, "block")
-        out = g.pre_llm_call("revue usability", session_id="s")
-        self.assertIn("nngroup.com" if False else "https://x/a", out["context"])
-        self.assertIsNone(g.pre_llm_call("usability encore", session_id="s"))
+        out = g.hint("revue usability", session_id="s")
+        self.assertIn("https://x/a", out)
+        self.assertIsNone(g.hint("usability encore", session_id="s"))
         g2 = es.Guard(READING, "block")
         g2.observe("terminal", {"command": "curl https://www.nngroup.com/feed"}, session_id="t")
-        self.assertIsNone(g2.pre_llm_call("usability", session_id="t"))
+        self.assertIsNone(g2.hint("usability", session_id="t"))
 
     def test_probe_status(self):
         src = READING["domains"]["ux"]["sources"][0]
@@ -158,38 +164,37 @@ class Reminder(unittest.TestCase):
 
     def test_block_once_per_domain_and_session(self):
         g = es.Guard(self.data, "block")
-        first = g.pre_tool_call("write_file", {"path": "a.css"}, session_id="s1")
-        self.assertEqual(first["action"], "block")
-        self.assertIn("modern-web-guidance", first["message"])
-        self.assertIsNone(g.pre_tool_call("write_file", {"path": "b.css"}, session_id="s1"))
-        self.assertIsNotNone(g.pre_tool_call("write_file", {"path": "a.css"}, session_id="s2"))
+        first = g.refusal("write_file", {"path": "a.css"}, session_id="s1")
+        self.assertIn("modern-web-guidance", first)
+        self.assertIsNone(g.refusal("write_file", {"path": "b.css"}, session_id="s1"))
+        self.assertIsNotNone(g.refusal("write_file", {"path": "a.css"}, session_id="s2"))
 
     def test_consulting_first_lets_the_write_through(self):
         g = es.Guard(self.data, "block")
         g.observe("terminal", {"command": "npx -y modern-web-guidance@latest retrieve dialog"}, session_id="s")
-        self.assertIsNone(g.pre_tool_call("write_file", {"path": "a.css"}, session_id="s"))
+        self.assertIsNone(g.refusal("write_file", {"path": "a.css"}, session_id="s"))
 
     def test_listing_or_writing_is_not_consulting(self):
         g = es.Guard(self.data, "block")
         g.observe("terminal", {"command": "hermes source-first show front-web"}, session_id="s")
         g.observe("write_file", {"path": "x", "content": "modern-web-guidance"}, session_id="s")
-        self.assertIsNotNone(g.pre_tool_call("write_file", {"path": "a.css"}, session_id="s"))
+        self.assertIsNotNone(g.refusal("write_file", {"path": "a.css"}, session_id="s"))
 
     def test_v4a_patch_paths_are_checked(self):
         g = es.Guard(self.data, "block")
         args = {"mode": "patch", "patch": "*** Begin Patch\n*** Update File: site/wrangler.toml\n@@\n-a\n+b\n"}
-        self.assertIn("cloudflare", g.pre_tool_call("patch", args, session_id="s")["message"])
+        self.assertIn("cloudflare", g.refusal("patch", args, session_id="s"))
 
     def test_warn_mode_appends_once_and_never_blocks(self):
         g = es.Guard(self.data, "warn")
-        self.assertIsNone(g.pre_tool_call("write_file", {"path": "a.css"}, session_id="s"))
-        out = g.transform_tool_result("write_file", {"path": "a.css"}, '{"ok": true}', session_id="s")
+        self.assertIsNone(g.refusal("write_file", {"path": "a.css"}, session_id="s"))
+        out = g.annotate("write_file", {"path": "a.css"}, '{"ok": true}', session_id="s")
         self.assertIn("source-first:", out)
-        self.assertIsNone(g.transform_tool_result("write_file", {"path": "a.css"}, "{}", session_id="s"))
+        self.assertIsNone(g.annotate("write_file", {"path": "a.css"}, "{}", session_id="s"))
 
     def test_off_mode_and_uncovered_files_are_silent(self):
-        self.assertIsNone(es.Guard(self.data, "off").pre_tool_call("write_file", {"path": "a.css"}, session_id="s"))
-        self.assertIsNone(es.Guard(self.data, "block").pre_tool_call("write_file", {"path": "notes.md"}, session_id="s"))
+        self.assertIsNone(es.Guard(self.data, "off").refusal("write_file", {"path": "a.css"}, session_id="s"))
+        self.assertIsNone(es.Guard(self.data, "block").refusal("write_file", {"path": "notes.md"}, session_id="s"))
 
 
 class Publication(unittest.TestCase):
@@ -197,7 +202,7 @@ class Publication(unittest.TestCase):
         data = registry.load()
         self.assertEqual(es.Guard(data).mode, "warn")
         self.assertEqual(es.Guard(data, "bogus").mode, "warn")
-        self.assertIsNone(es.Guard(data).pre_tool_call("write_file", {"path": "a.css"}, session_id="s"))
+        self.assertIsNone(es.Guard(data).refusal("write_file", {"path": "a.css"}, session_id="s"))
 
     def test_probe_refuses_non_https(self):
         with self.assertRaises(ValueError):
@@ -266,7 +271,7 @@ class Journal(unittest.TestCase):
 
     def test_reminder_and_consultation_are_logged_once_with_ids_only(self):
         kw = {"session_id": "s1"}
-        self.guard.pre_tool_call("write_file", {"path": "a.html", "content": "SECRET"}, **kw)
+        self.guard.refusal("write_file", {"path": "a.html", "content": "SECRET"}, **kw)
         for _ in range(2):
             self.guard.observe("terminal", {"command": "npx -y modern-web-guidance@latest search x"}, **kw)
         rows = es.journal.read(self.path)
@@ -296,87 +301,112 @@ class Journal(unittest.TestCase):
         self.assertEqual(rep["journal_days"], 200)
 
     def test_off_disables_and_bad_path_never_raises(self):
-        self.assertIsNone(es.journal.resolve("off"))
+        self.assertIsNone(es.journal.resolve("off", self.path.parent, self.path.parent))
         es.journal.record(None, "consult", "s", "d")
         es.journal.record(Path("/proc/nope/j.jsonl"), "consult", "s", "d")
 
-    def test_default_follows_active_hermes_home_and_moves_old_journal(self):
-        import types
-        homes = [Path(self.dir.name) / "a", Path(self.dir.name) / "b"]
-        current = {"home": homes[0]}
-        fake = types.ModuleType("hermes_constants")
-        fake.get_hermes_home = lambda: current["home"]
-        old = homes[0] / "source-first" / "journal.jsonl"
+    def test_old_journal_moves_once_and_a_deleted_profile_stays_deleted(self):
+        home = Path(self.dir.name) / "profile"
+        data_dir = home / "plugin-data" / "source-first"
+        old = home / "source-first" / "journal.jsonl"
         old.parent.mkdir(parents=True)
         old.write_text('{"ts": 1, "event": "consult", "session": "s", "domain": "d"}\n')
-        saved = {k: sys.modules.get(k) for k in ("hermes_constants", "plugins", "plugins.plugin_storage")}
-        sys.modules.update({"hermes_constants": fake, "plugins": None, "plugins.plugin_storage": None})
-        try:
-            path = es.journal.resolve("")
-            self.assertEqual(len(es.journal.read(path)), 1)  # 0.8 journal moved, not lost
-            self.assertFalse(old.exists())
-            current["home"] = homes[1]
-            es.journal.record(path, "hint", "s2", "d")
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
-        self.assertTrue((homes[0] / "plugin-data" / "source-first" / "journal.jsonl").is_file())
-        self.assertTrue((homes[1] / "plugin-data" / "source-first" / "journal.jsonl").is_file())
+        path = es.journal.resolve("", data_dir, home)
+        self.assertEqual(path, data_dir / "journal.jsonl")
+        self.assertEqual(len(es.journal.read(path)), 1)
+        self.assertFalse(old.exists())
+        shutil.rmtree(home)
+        es.journal.record(path, "hint", "s2", "d")
+        self.assertFalse(home.exists())
 
 
-class StockHermes(unittest.TestCase):
-    def test_catalog_loads_with_hermes_yaml_and_without_pyyaml(self):
-        import types
-        import yaml as parser  # stands in for the parser behind hermes_yaml
-        calls = []
-        fake = types.ModuleType("hermes_yaml")
-        fake.safe_load = lambda text: calls.append(1) or parser.safe_load(text)
-        saved = {k: sys.modules.get(k) for k in ("yaml", "hermes_yaml")}
-        sys.modules.update({"yaml": None, "hermes_yaml": fake})
-        try:
-            spec = importlib.util.spec_from_file_location("source_first_registry_stock", ROOT / "registry.py")
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            self.assertIn("front-web", mod.load()["domains"])
-            self.assertTrue(calls)
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    sys.modules.pop(k, None)
-                else:
-                    sys.modules[k] = v
+class Sdk(unittest.TestCase):
+    """The exported plugin, run through the SDK's own offline host."""
 
+    def host(self, home=None, secrets=None, **settings):
+        host = TestHost(es.plugin, plugin_id="source-first", services=FakeServices(
+            settings=settings, profile_home=home,
+            secrets=FakeSecrets(secrets, declared={"GITHUB_TOKEN", "GH_TOKEN"})))
+        self.addCleanup(host.dispose)
+        return host
 
-class Registration(unittest.TestCase):
-    class Ctx:
-        def __init__(self, settings=None):
-            self.settings, self.calls = settings or {}, []
+    @staticmethod
+    def write(host, session="s", path="a.css"):
+        call = {"tool_name": "write_file", "args": {"path": path}, "session_id": session}
+        refused = host.fire_hook(tool.before_call, call)
+        result = host.fire_hook(tool.transform_result, {**call, "result": '{"ok": true}'})
+        return refused[0], result[0]
 
-        def get_config(self, key, default=None):
-            return self.settings.get(key, default)
-
-        def __getattr__(self, name):
-            return lambda *a, **k: self.calls.append((name, a, k))
-
-    def test_registers_public_surfaces(self):
-        ctx = self.Ctx()
-        es.register(ctx)
-        names = [c[0] for c in ctx.calls]
-        for want in ("register_skill", "register_system_prompt_section", "register_command",
-                     "register_cli_command"):
-            self.assertIn(want, names)
-        hooks = sorted(c[1][0] for c in ctx.calls if c[0] == "register_hook")
-        self.assertEqual(hooks, ["post_tool_call", "pre_llm_call", "pre_tool_call", "transform_tool_result"])
+    def test_manifest_matches_declarations(self):
+        manifest = registry.YAML(typ="safe").load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(manifest["provides_hooks"]), es.plugin.declarations()["provides_hooks"])
         self.assertTrue((ROOT / "skills" / "consult" / "SKILL.md").is_file())
 
+    def test_warn_annotates_the_first_write_only(self):
+        host = self.host()
+        refused, result = self.write(host)
+        self.assertIsNone(refused)
+        self.assertTrue(result.startswith('{"ok": true}'))
+        self.assertIn("modern-web-guidance", result)
+        self.assertEqual(self.write(host), (None, None))
+
+    def test_block_refuses_the_first_write_only(self):
+        host = self.host(reminder="block")
+        refused, _ = self.write(host)
+        self.assertEqual(refused["action"], "block")
+        self.assertIn("modern-web-guidance", refused["message"])
+        self.assertEqual(self.write(host), (None, None))
+
+    def test_consultation_silences_the_reminder_and_is_journaled(self):
+        host = self.host(reminder="block")
+        host.fire_hook(tool.finished, {"tool_name": "terminal", "session_id": "s", "result": "ok",
+                                       "args": {"command": "npx -y modern-web-guidance@1.0.4 search dialog"}})
+        self.assertEqual(self.write(host), (None, None))
+        rows = es.journal.read(host.services.data_dir / "journal.jsonl")
+        self.assertEqual([(r["event"], r["source"]) for r in rows], [("consult", "modern-web-guidance")])
+        self.assertIn("1  front-web/modern-web-guidance", host.run_command("source-first usage"))
+
+    def test_topic_hint_adds_context_once(self):
+        host = self.host()
+        event = {"user_message": "édite le compose.yaml", "conversation_history": [], "is_first_turn": True,
+                 "session_id": "s"}
+        self.assertIn("docker", host.fire_hook(turn.before_start, event)[0]["context"])
+        self.assertEqual(host.fire_hook(turn.before_start, event), [None])
+
+    def test_profiles_keep_their_own_settings_and_memory(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            first, second = self.host(home=a, reminder="block"), self.host(home=b, reminder="off")
+            self.assertIsNotNone(self.write(first)[0])
+            self.assertEqual(self.write(second), (None, None))
+
+    def test_commands(self):
+        host = self.host(disabled_domains=["linux"])
+        self.assertIn("modern-web-guidance", host.run_command("refs", " front-web "))
+        self.assertIn("modern-web-guidance", host.run_command("source-first show", ["front-web"]))
+        listing = host.run_command("source-first")
+        self.assertEqual(listing, host.run_command("source-first list"))
+        self.assertIn("front-web: ", listing)
+        self.assertNotIn("linux: ", listing)
+        self.assertEqual(json.loads(host.run_command("source-first usage", ["--days", "7", "--json"]))["days"], 7)
+
+    def test_check_passes_the_token_and_reports_errors_in_its_status(self):
+        seen = []
+
+        def fetch(url, token=None):
+            seen.append(token)
+            raise OSError("offline")
+
+        with mock.patch.object(drift, "_fetch", fetch), mock.patch.object(drift, "check_reading", lambda *a: ("current", "")):
+            result = self.host(secrets={"GH_TOKEN": "t"}).run_command("source-first check", ["--json"])
+        self.assertEqual(set(seen), {"t"})
+        self.assertEqual(result.status, 1)
+        self.assertIn("error", {r["status"] for r in json.loads(result.text)})
+
     def test_broken_user_file_falls_back_to_default(self):
-        ctx = self.Ctx({"sources_file": "/nonexistent/sources.yaml"})
-        es.register(ctx)
-        section = [c for c in ctx.calls if c[0] == "register_system_prompt_section"][0]
-        self.assertIn("front-web", section[1][1])
+        host = self.host(sources_file="/nonexistent/sources.yaml")
+        with self.assertLogs("source_first", "WARNING"):
+            host.__enter__()
+        self.assertIn("front-web", es._index(None, host.services.to_services()))
 
 
 if __name__ == "__main__":

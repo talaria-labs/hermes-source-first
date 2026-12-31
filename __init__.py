@@ -1,6 +1,6 @@
 """source-first: route agents to expert sources per domain, without importing skills.
 
-Surfaces (public plugin API only):
+Surfaces (public `hermes_sdk` only):
 - system prompt section: a one-line index of covered domains;
 - bundled skill `source-first:consult` (not in the skill index, so no bloat);
 - slash command `/refs <domain>`;
@@ -16,13 +16,16 @@ import json
 import logging
 import re
 import threading
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional
+
+from hermes_sdk import CliArgument, CliResult, Plugin, tool, turn
+from hermes_sdk.hooks import AddContext, ReplaceResult, ToolBlock
 
 from . import drift, journal, registry
 
 log = logging.getLogger(__name__)
-HERE = Path(__file__).resolve().parent
 WRITE_TOOLS = ("write_file", "patch")
 V4A_PATH = re.compile(r"\*\*\* (?:Update|Add) File: (.+)")
 MODES = ("block", "warn", "off")
@@ -84,8 +87,8 @@ class Guard:
             journal.record(self.journal_path, "reminder", sid, dom)
         return todo
 
-    def pre_llm_call(self, user_message: str = "", **kw: Any) -> Optional[dict[str, str]]:
-        """Inject a short consult hint once per session and domain when the task matches `topics`."""
+    def hint(self, user_message: Any = "", **kw: Any) -> Optional[str]:
+        """A short consult hint, once per session and domain when the task matches `topics`."""
         if self.mode == "off" or not isinstance(user_message, str):
             return None
         sid = self.session(kw)
@@ -101,7 +104,7 @@ class Guard:
         lines = ["source-first: this task matches " + ", ".join(hit)
                  + ". Consult the sources below before relying on model memory; cite by link, copy nothing."]
         lines += [registry.describe(self.data, d) for d in hit]
-        return {"context": "\n".join(lines)}
+        return "\n".join(lines)
 
     def message(self, domains: list[str]) -> str:
         lines = ["source-first: this write touches " + ", ".join(domains)
@@ -112,75 +115,129 @@ class Guard:
                      "project rules, cite it. One reminder per domain and session: the next write passes.")
         return "\n".join(lines)
 
-    def pre_tool_call(self, tool_name: str = "", args: Any = None, **kw: Any) -> Optional[dict[str, str]]:
+    def refusal(self, tool_name: str = "", args: Any = None, **kw: Any) -> Optional[str]:
+        """`block` mode: the message that refuses this write, once per session and domain."""
         if self.mode != "block":
             return None
         todo = self.due(tool_name, args, kw)
-        return {"action": "block", "message": self.message(todo)} if todo else None
+        return self.message(todo) if todo else None
 
-    def transform_tool_result(self, tool_name: str = "", args: Any = None, result: Any = None,
-                              **kw: Any) -> Optional[str]:
+    def annotate(self, tool_name: str = "", args: Any = None, result: Any = None,
+                 **kw: Any) -> Optional[str]:
+        """`warn` mode: the write result followed by the reminder, once per session and domain."""
         if self.mode != "warn" or not isinstance(result, str):
             return None
         todo = self.due(tool_name, args, kw)
         return result + "\n\n---\n" + self.message(todo) if todo else None
 
 
-def _cli(data_ref: dict[str, Any], journal_ref: dict[str, Any]):
-    def setup(sub):
-        cmds = sub.add_subparsers(dest="source_first_cmd")
-        cmds.add_parser("list", help="List covered domains")
-        show = cmds.add_parser("show", help="Show the sources of a domain")
-        show.add_argument("domain")
-        chk = cmds.add_parser("check", help="Compare pinned sources with upstream")
-        chk.add_argument("--json", action="store_true", help="Machine-readable output")
-        use = cmds.add_parser("usage", help="Sessions that consulted each source (journal)")
-        use.add_argument("--days", type=int, default=90, help="Window in days (default 90)")
-        use.add_argument("--json", action="store_true", help="Machine-readable output")
-        sub.set_defaults(func=handler)
+class State:
+    """Settings, catalog, journal and reminder memory of one profile."""
 
-    def handler(args) -> int:
-        data = data_ref["data"]
-        cmd = getattr(args, "source_first_cmd", None)
-        if cmd == "show":
-            print(registry.describe(data, args.domain))
-        elif cmd == "check":
-            rows = drift.check(data)
-            print(json.dumps(rows, indent=2) if args.json else drift.render(rows))
-            return 1 if any(r["status"] == "error" for r in rows) else 0
-        elif cmd == "usage":
-            report = journal.usage(data, journal.read(journal_ref["path"]), args.days)
-            print(json.dumps(report, indent=2, ensure_ascii=False) if args.json else journal.render(report))
-        else:
-            for name, dom in sorted(data.get("domains", {}).items()):
-                print(f"{name}: {dom.get('title', '')} ({len(dom.get('sources', []))} sources)")
-        return 0
-
-    return setup, handler
+    def __init__(self, services: Any):
+        get = services.settings.get
+        disabled = get("disabled_domains", []) or []
+        try:
+            self.data = registry.load(get("sources_file", "") or "", disabled)
+        except Exception as exc:  # a broken user file must not break Hermes
+            log.warning("source-first: %s; falling back to the default catalog", exc)
+            self.data = registry.load("", disabled)
+        self.journal_path = journal.resolve(str(get("journal_file", "") or ""),
+                                            services.data_dir, services.profile_home)
+        self.guard = Guard(self.data, get("reminder", "warn") or "warn", self.journal_path)
 
 
-def register(ctx) -> None:
-    sources_file = ctx.get_config("sources_file", default="") or ""
-    disabled = ctx.get_config("disabled_domains", default=[]) or []
-    mode = ctx.get_config("reminder", default="warn") or "warn"
-    try:
-        data = registry.load(sources_file, disabled)
-    except Exception as exc:  # a broken user file must not break Hermes
-        log.warning("source-first: %s; falling back to the default catalog", exc)
-        data = registry.load("", disabled)
-    journal_path = journal.resolve(str(ctx.get_config("journal_file", default="") or ""))
-    guard = Guard(data, mode, journal_path)
-    data_ref = {"data": data}
+plugin = Plugin()
+_states: dict[str, State] = {}
+_states_lock = threading.Lock()
 
-    ctx.register_skill("consult", HERE / "skills" / "consult" / "SKILL.md")
-    ctx.register_system_prompt_section("source-first.index", registry.index_text(data),
-                                       position="after_memory", max_chars=600)
-    ctx.register_command("refs", lambda raw="": registry.describe(data, (raw or "").strip()),
-                         description="Show expert sources for a domain")
-    setup, handler = _cli(data_ref, {"path": journal_path})
-    ctx.register_cli_command(name="source-first", help="Expert sources registry",
-                             setup_fn=setup, handler_fn=handler)
-    ctx.register_hook("post_tool_call", guard.observe)
-    ctx.register_hook("pre_llm_call", guard.pre_llm_call)
-    ctx.register_hook("pre_tool_call", guard.pre_tool_call)
-    ctx.register_hook("transform_tool_result", guard.transform_tool_result)
+
+def _state(services: Any) -> State:
+    key = str(services.profile_home)
+    with _states_lock:
+        if key not in _states:
+            _states[key] = State(services)
+        return _states[key]
+
+
+@plugin.setup
+def _setup(ctx):
+    """Read settings at activation, so a reload picks up a changed configuration."""
+    with _states_lock:
+        _states.pop(str(ctx.services.profile_home), None)
+    _state(ctx.services)
+
+
+def _ids(event: Any) -> dict[str, Any]:
+    return {"session_id": event.session_id, "task_id": event.task_id}
+
+
+@plugin.on(tool.finished)
+def _observe(ctx, event):
+    _state(ctx.services).guard.observe(event.tool_name, event.args, **_ids(event))
+
+
+@plugin.on(turn.before_start)
+def _hint(ctx, event):
+    text = _state(ctx.services).guard.hint(event.user_message, **_ids(event))
+    return AddContext(text) if text else None
+
+
+@plugin.on(tool.before_call)
+def _refuse(ctx, event):
+    text = _state(ctx.services).guard.refusal(event.tool_name, event.args, **_ids(event))
+    return ToolBlock(text) if text else None
+
+
+@plugin.on(tool.transform_result)
+def _annotate(ctx, event):
+    text = _state(ctx.services).guard.annotate(event.tool_name, event.args, event.result, **_ids(event))
+    return ReplaceResult(text) if text else None
+
+
+def _index(session, services) -> str:
+    return registry.index_text(_state(services).data)
+
+
+plugin.skill("consult", "skills/consult/SKILL.md")
+plugin.system_prompt_section("source-first.index", _index, max_chars=600)
+
+
+@plugin.command("refs", "Show expert sources for a domain")
+def _refs(ctx, raw_args):
+    return registry.describe(_state(ctx.services).data, (raw_args or "").strip())
+
+
+JSON_FLAG = CliArgument("--json", "Machine-readable output", flag=True)
+
+
+def _list(ctx, args):
+    domains = _state(ctx.services).data.get("domains", {})
+    return "\n".join(f"{name}: {dom.get('title', '')} ({len(dom.get('sources', []))} sources)"
+                     for name, dom in sorted(domains.items()))
+
+
+plugin.cli_command("source-first", "Expert sources registry")(_list)
+plugin.cli_command("source-first list", "List covered domains")(_list)
+
+
+@plugin.cli_command("source-first show", "Show the sources of a domain", arguments=(CliArgument("domain"),))
+def _show(ctx, args):
+    return registry.describe(_state(ctx.services).data, args["domain"])
+
+
+@plugin.cli_command("source-first check", "Compare pinned sources with upstream", arguments=(JSON_FLAG,))
+def _check(ctx, args):
+    secret = ctx.services.secrets.get
+    token = secret("GITHUB_TOKEN") or secret("GH_TOKEN")
+    rows = drift.check(_state(ctx.services).data, fetch=partial(drift._fetch, token=token))
+    text = json.dumps(rows, indent=2) if args["json"] else drift.render(rows)
+    return CliResult(text, int(any(r["status"] == "error" for r in rows)))
+
+
+@plugin.cli_command("source-first usage", "Sessions that consulted each source (journal)",
+                    arguments=(CliArgument("--days", "Window in days (default 90)", kind=int, default=90), JSON_FLAG))
+def _usage(ctx, args):
+    state = _state(ctx.services)
+    report = journal.usage(state.data, journal.read(state.journal_path), args["days"])
+    return json.dumps(report, indent=2, ensure_ascii=False) if args["json"] else journal.render(report)

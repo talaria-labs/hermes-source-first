@@ -78,4 +78,4 @@ In the PR description, say who maintains the source and why an agent should use 
 
 ## Code changes
 
-Bug fixes and features are welcome too. Keep the plugin on Hermes's public surfaces (hooks and `register_*` APIs), standard library only, and add a test with the change.
+Bug fixes and features are welcome too. Keep the plugin on Hermes's public Python SDK (`hermes_sdk`), standard library plus `ruamel.yaml` only, and add a test with the change. Tests need `hermes_sdk`: run them with Hermes's own Python, or put a Hermes checkout on `PYTHONPATH` as `.github/workflows/tests.yml` does. `hermes plugins validate . --require-sdk` must pass.

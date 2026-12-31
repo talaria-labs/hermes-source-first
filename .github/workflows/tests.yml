@@ -9,8 +9,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4  # hermes_sdk ships with Hermes, not on PyPI
+        with:
+          repository: NousResearch/hermes-agent
+          ref: v1.1.2
+          path: .hermes-agent
+          sparse-checkout: hermes_sdk
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install "pyyaml>=6,<7"
+      - run: pip install "ruamel.yaml>=0.18,<0.19" "pydantic>=2,<3"
       - run: python -m unittest discover -s tests -v
+        env:
+          PYTHONPATH: .hermes-agent

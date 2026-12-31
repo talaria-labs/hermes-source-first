@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0
+
+- The plugin now uses Hermes's Python SDK (`hermes_sdk`) instead of `register(ctx)`. It needs Hermes 1.1.0 or later; on Hermes 1.0.x, stay on 0.10.0. Settings, reminders, commands, the `consult` skill and the usage journal keep their behavior and location.
+- `hermes source-first` subcommands also work with `plugins.isolation: host`.
+- YAML is read with `ruamel.yaml`, which Hermes ships; it is declared in `python_dependencies`. `GITHUB_TOKEN` and `GH_TOKEN` are declared as optional.
+
 ## 0.10.0
 
 - The starter catalog keeps generic professional practice only. Removed: Ghost theme sources (`ghost-theme-docs`, `gscan-rules`; one product, not the front-end domain) and laws (`cnil-electronic-prospecting`, `us-code-can-spam`; they depend on the user's country). To keep them, copy their entries into your own `sources_file`. CONTRIBUTING gains a "Practice, not law" gate.

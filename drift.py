@@ -2,8 +2,8 @@
 
 Network: HTTPS GET to api.github.com only, one request per pinned source.
 Uses GITHUB_TOKEN or GH_TOKEN when set (higher rate limit); works without.
-The token is optional, read only through Hermes's secret scope (active agent); outside
-Hermes the check runs anonymously. Authenticated requests never follow redirects.
+The token is optional, read by the caller through the SDK's declared secrets; without it
+the check runs anonymously. Authenticated requests never follow redirects.
 Reading probes accept https:// URLs only.
 """
 from __future__ import annotations
@@ -21,14 +21,6 @@ Fetch = Callable[[str], Any]
 Probe = Callable[[str], str]  # URL -> body text; raises on HTTP or network error
 
 
-def _secret(name: str) -> str | None:
-    try:
-        from agent.secret_scope import get_secret
-    except ImportError:  # outside Hermes: anonymous
-        return None
-    return get_secret(name)
-
-
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):  # keep the token on api.github.com
         return None
@@ -37,10 +29,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _AUTH_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _fetch(url: str) -> Any:
+def _fetch(url: str, token: str | None = None) -> Any:
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                "User-Agent": "hermes-source-first"})
-    token = _secret("GITHUB_TOKEN") or _secret("GH_TOKEN")
     if token and url.startswith("https://api.github.com/"):
         req.add_header("Authorization", f"Bearer {token}")
         opener = _AUTH_OPENER.open
